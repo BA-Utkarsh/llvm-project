@@ -147,6 +147,21 @@ struct TestLinalgElementwiseFusion
       *this, "collapse-dimensions-control",
       llvm::cl::desc("Test controlling dimension collapse pattern")};
 
+  Option<bool> fuseWithCostModel{
+      *this, "fuse-with-cost-model",
+      llvm::cl::desc("Test fusion with cost model control function"),
+      llvm::cl::init(false)};
+
+  Option<int64_t> maxChainLength{
+      *this, "max-chain-length",
+      llvm::cl::desc("Maximum fusion chain length for cost model"),
+      llvm::cl::init(8)};
+
+  Option<int64_t> maxBodyOps{
+      *this, "max-body-ops",
+      llvm::cl::desc("Maximum operations in fused body"),
+      llvm::cl::init(16)};
+
   void runOnOperation() override {
     MLIRContext *context = &this->getContext();
     func::FuncOp funcOp = this->getOperation();
@@ -268,6 +283,86 @@ struct TestLinalgElementwiseFusion
           };
       RewritePatternSet patterns(context);
       linalg::populateCollapseDimensions(patterns, collapseFn);
+      if (failed(applyPatternsGreedily(funcOp.getBody(), std::move(patterns))))
+        return signalPassFailure();
+      return;
+    }
+
+    if (fuseWithCostModel) {
+      // Cost model parameters captured from pass options
+      int64_t maxChain = maxChainLength;
+      int64_t maxOps = maxBodyOps;
+
+      // Helper to count operations in a generic op's body
+      auto countBodyOps = [](linalg::GenericOp op) -> int64_t {
+        int64_t count = 0;
+        for (Operation &bodyOp : op.getBody()->without_terminator()) {
+          (void)bodyOp;
+          count++;
+        }
+        return count;
+      };
+
+      // Helper to count fusion chain depth
+      std::function<int64_t(OpOperand *, int64_t)> countChainDepth =
+          [&](OpOperand *fusedOperand, int64_t depth) -> int64_t {
+        if (depth <= 0)
+          return 0;
+        Operation *producer = fusedOperand->get().getDefiningOp();
+        if (!producer)
+          return 0;
+        auto genericProducer = dyn_cast<linalg::GenericOp>(producer);
+        if (!genericProducer)
+          return 0;
+
+        int64_t maxChildDepth = 0;
+        for (OpOperand &operand : genericProducer->getOpOperands()) {
+          if (linalg::areElementwiseOpsFusable(&operand)) {
+            int64_t childDepth = countChainDepth(&operand, depth - 1);
+            maxChildDepth = std::max(maxChildDepth, childDepth);
+          }
+        }
+        return 1 + maxChildDepth;
+      };
+
+      // Cost model control function
+      linalg::ControlFusionFn costModelControlFn =
+          [&](OpOperand *fusedOperand) -> bool {
+        Operation *producer = fusedOperand->get().getDefiningOp();
+        if (!producer || !producer->hasOneUse())
+          return false;
+
+        auto genericProducer = dyn_cast<linalg::GenericOp>(producer);
+        auto genericConsumer =
+            dyn_cast<linalg::GenericOp>(fusedOperand->getOwner());
+        if (!genericProducer || !genericConsumer)
+          return true; // Allow non-generic fusion
+
+        // Check 1: Chain depth limit
+        int64_t chainDepth = countChainDepth(fusedOperand, 20);
+        if (chainDepth > maxChain) {
+          llvm::errs() << "CostModel: REJECT - chain depth " << chainDepth
+                       << " > max " << maxChain << "\n";
+          return false;
+        }
+
+        // Check 2: Total body operations limit
+        int64_t producerOps = countBodyOps(genericProducer);
+        int64_t consumerOps = countBodyOps(genericConsumer);
+        int64_t totalOps = producerOps + consumerOps;
+        if (totalOps > maxOps) {
+          llvm::errs() << "CostModel: REJECT - total ops " << totalOps
+                       << " > max " << maxOps << "\n";
+          return false;
+        }
+
+        llvm::errs() << "CostModel: ACCEPT - chain=" << chainDepth
+                     << " ops=" << totalOps << "\n";
+        return true;
+      };
+
+      RewritePatternSet patterns(context);
+      linalg::populateElementwiseOpsFusionPatterns(patterns, costModelControlFn);
       if (failed(applyPatternsGreedily(funcOp.getBody(), std::move(patterns))))
         return signalPassFailure();
       return;

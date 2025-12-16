@@ -3,6 +3,7 @@ add_mlir_dialect_library(MLIRLinalgTransforms
   BubbleUpExtractSlice.cpp
   BufferizableOpInterfaceImpl.cpp
   ConstantFold.cpp
+  CostModelFusion.cpp
   ConvertToDestinationStyle.cpp
   ConvertConv2DToImg2Col.cpp
   DataLayoutPropagation.cpp
